@@ -23,6 +23,8 @@ import com.google.common.collect.ImmutableMap;
 
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.property.Property;
+import io.kestra.core.models.tasks.RunnableTaskException;
+import io.kestra.core.models.validations.ModelValidator;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
 import io.kestra.core.serializers.JacksonMapper;
@@ -38,8 +40,7 @@ import io.kestra.plugin.scripts.runner.docker.Docker;
 import jakarta.inject.Inject;
 
 import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.*;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @KestraTest
@@ -50,6 +51,9 @@ public class IngestionTest {
 
     @Inject
     private StorageInterface storageInterface;
+
+    @Inject
+    private ModelValidator modelValidator;
 
     @Test
     void runWithRecipeFile() throws Exception {
@@ -410,6 +414,85 @@ public class IngestionTest {
         ScriptOutput run = task.run(runContext);
         assertThat(run.getExitCode(), is(0));
         assertThat(run.getOutputFiles().containsKey("out.json"), is(true));
+    }
+
+    @Test
+    void existingYamlStillBinds() throws Exception {
+        var task = JacksonMapper.ofYaml().readValue("""
+            id: %s
+            type: io.kestra.plugin.datahub.Ingestion
+            containerImage: custom:1
+            env:
+              "{{ inputs.key }}": "{{ inputs.value }}"
+            taskRunner:
+              type: io.kestra.plugin.scripts.runner.docker.Docker
+              user: "1000"
+            inputFiles:
+              extra.txt: "{}"
+            namespaceFiles:
+              enabled: true
+            outputFiles:
+              - out.json
+            recipe:
+              source:
+                type: demo-data
+              sink:
+                type: console
+            """.formatted(IdUtils.create()), Ingestion.class);
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of("key", "MY_KEY", "value", "MY_VALUE"));
+
+        assertThat(modelValidator.isValid(task).isEmpty(), is(true));
+        assertThat(((Docker) task.getTaskRunner()).getUser(), is("1000"));
+        assertThat(runContext.render(task.getContainerImage()).as(String.class).orElseThrow(() -> new IllegalStateException("`containerImage` did not bind")), is("custom:1"));
+        assertThat(runContext.render(task.getEnv()).asMap(String.class, String.class), is(Map.of("MY_KEY", "MY_VALUE")));
+        assertThat(runContext.render(task.getOutputFiles()).asList(String.class), is(List.of("out.json")));
+    }
+
+    @Test
+    void beforeCommandsRunBeforeTheIngestion() throws Exception {
+        var task = processTask(List.of("datahub() { printf '%s\\n' \"$@\" > args.txt; }"))
+            .outputFiles(Property.ofValue(List.of("args.txt")))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        var output = task.run(runContext);
+
+        try (var args = runContext.storage().getFile(output.getOutputFiles().get("args.txt"))) {
+            var lines = new String(args.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
+            assertThat(lines, contains(is("ingest"), is("-c"), endsWith(".yml")));
+        }
+    }
+
+    @Test
+    void failingBeforeCommandStopsTheRunBeforeTheIngestion() throws Exception {
+        // without set -e the next line defines a no-op datahub and the run succeeds
+        var task = processTask(List.of("false", "datahub() { :; }")).build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+
+        var error = assertThrows(RunnableTaskException.class, () -> task.run(runContext));
+
+        assertThat(((ScriptOutput) error.getOutput()).getExitCode(), is(1));
+    }
+
+    @Test
+    void toStringDoesNotExposeEnv() {
+        var task = Ingestion.builder()
+            .id(IdUtils.create())
+            .type(Ingestion.class.getName())
+            .recipe(Map.of("source", Map.of("type", "demo-data")))
+            .env(Property.ofValue(Map.of("DATAHUB_GMS_TOKEN", "env-secret")))
+            .build();
+
+        assertThat(task.toString(), not(containsString("env-secret")));
+    }
+
+    private static Ingestion.IngestionBuilder<?, ?> processTask(List<String> beforeCommands) {
+        return Ingestion.builder()
+            .id(IdUtils.create())
+            .type(Ingestion.class.getName())
+            .taskRunner(Process.instance())
+            .recipe(Map.of("source", Map.of("type", "demo-data"), "sink", Map.of("type", "console")))
+            .beforeCommands(Property.ofValue(beforeCommands));
     }
 
     private String readRecipeFile(RunContext runContext, String fileName) throws IOException {

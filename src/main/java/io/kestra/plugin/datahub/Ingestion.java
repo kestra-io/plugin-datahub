@@ -20,8 +20,8 @@ import io.kestra.core.models.tasks.*;
 import io.kestra.core.models.tasks.runners.TaskRunner;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.JacksonMapper;
+import io.kestra.plugin.scripts.exec.AbstractExecScript;
 import io.kestra.plugin.scripts.exec.scripts.models.ScriptOutput;
-import io.kestra.plugin.scripts.exec.scripts.runners.CommandsWrapper;
 import io.kestra.plugin.scripts.runner.docker.Docker;
 
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -31,7 +31,8 @@ import lombok.*;
 import lombok.experimental.SuperBuilder;
 
 @SuperBuilder
-@ToString
+// callSuper = false keeps the inherited env out of toString, it can hold credentials
+@ToString(callSuper = false)
 @EqualsAndHashCode
 @Getter
 @NoArgsConstructor
@@ -84,7 +85,7 @@ import lombok.experimental.SuperBuilder;
         )
     }
 )
-public class Ingestion extends Task implements RunnableTask<ScriptOutput>, NamespaceFilesInterface, InputFilesInterface, OutputFilesInterface {
+public class Ingestion extends AbstractExecScript implements RunnableTask<ScriptOutput> {
 
     private static final ObjectMapper MAPPER = JacksonMapper.ofYaml();
 
@@ -94,15 +95,8 @@ public class Ingestion extends Task implements RunnableTask<ScriptOutput>, Names
         title = "The Ingestion DataHub docker image"
     )
     @Builder.Default
-    @PluginProperty(dynamic = true, group = "execution")
-    private String containerImage = DEFAULT_IMAGE;
-
-    @Schema(
-        title = "Environment variables",
-        description = "Environment variables to set in the ingestion container."
-    )
-    @PluginProperty(dynamic = true, group = "execution")
-    private Map<String, String> env;
+    @PluginProperty(group = "execution")
+    private Property<String> containerImage = Property.ofValue(DEFAULT_IMAGE);
 
     @Schema(
         title = "The task runner to use",
@@ -125,34 +119,24 @@ public class Ingestion extends Task implements RunnableTask<ScriptOutput>, Names
     @PluginProperty(dynamic = true, group = "main")
     private Object recipe;
 
-    @PluginProperty(group = "source")
-    private NamespaceFiles namespaceFiles;
-
-    @PluginProperty(group = "source")
-    private Object inputFiles;
-
-    @PluginProperty(group = "destination")
-    private Property<List<String>> outputFiles;
-
     @Override
     public ScriptOutput run(RunContext runContext) throws Exception {
         var recipeFileName = getRecipe(runContext);
 
-        if (inputFiles == null) {
-            inputFiles = new HashMap<String, String>();
-        }
-        var renderedOutputFiles = runContext.render(this.outputFiles).asList(String.class);
-
-        return new CommandsWrapper(runContext)
+        var commandsWrapper = this.commands(runContext)
             .withLogConsumer(new DataHubLogConsumer(runContext))
-            .withWarningOnStdErr(true)
-            .withTaskRunner(taskRunner(this.taskRunner))
-            .withContainerImage(this.containerImage)
-            .withCommands(Property.ofValue(List.of("datahub", "ingest", "-c", recipeFileName)))
-            .withEnv(Optional.ofNullable(env).orElse(new HashMap<>()))
-            .withNamespaceFiles(namespaceFiles)
-            .withInputFiles(inputFiles)
-            .withOutputFiles(renderedOutputFiles.isEmpty() ? null : renderedOutputFiles)
+            .withTaskRunner(taskRunner(this.taskRunner));
+
+        if (this.getBeforeCommands() == null) {
+            return commandsWrapper.withCommands(Property.ofValue(List.of("datahub", "ingest", "-c", recipeFileName))).run();
+        }
+
+        // core joins beforeCommands and commands into one shell script, the recipe file name is generated so it needs no quoting
+        return commandsWrapper
+            .withInterpreter(this.getInterpreter())
+            .withBeforeCommands(this.getBeforeCommands())
+            .withBeforeCommandsWithOptions(true)
+            .withCommands(Property.ofValue(List.of("datahub ingest -c %s".formatted(recipeFileName))))
             .run();
     }
 
