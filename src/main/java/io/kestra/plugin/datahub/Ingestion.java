@@ -92,7 +92,9 @@ public class Ingestion extends AbstractExecScript implements RunnableTask<Script
     private static final String DEFAULT_IMAGE = "acryldata/datahub-ingestion:head";
 
     @Schema(
-        title = "The Ingestion DataHub docker image"
+        title = "The Ingestion DataHub docker image",
+        description = """
+            Used only by container-based task runners, defaults to `acryldata/datahub-ingestion:head`."""
     )
     @Builder.Default
     @PluginProperty(group = "execution")
