@@ -21,7 +21,7 @@ Single-module plugin. Source packages under `io.kestra.plugin`:
 
 ### Key Plugin Classes
 
-- `io.kestra.plugin.datahub.Ingestion`
+- `io.kestra.plugin.datahub.Ingestion` (extends `AbstractExecScript` for `beforeCommands`, namespace and input/output files and `durable` on Kestra 2.1+)
 
 ### Project Structure
 
